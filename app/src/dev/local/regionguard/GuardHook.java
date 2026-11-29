@@ -5,10 +5,12 @@ import android.content.Context;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.location.Location;
 import android.location.LocationManager;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.LocaleList;
+import android.os.Process;
 import android.system.Os;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
@@ -24,9 +26,15 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 
+/** Runs in every app in the LSPosed scope. Protection is decided once, when the app's process starts. */
 public final class GuardHook extends XposedModule {
-    private static final Set<String> BROWSERS = new HashSet<>(Arrays.asList("com.android.chrome", "com.microsoft.emmx", "mark.via", "com.quark.browser"));
+    /** Chromium browsers: their profile is rewritten and their renderers get the zone from the Zygisk part. */
+    private static final Set<String> BROWSERS = new HashSet<>(Arrays.asList("com.android.chrome", "com.microsoft.emmx"));
+    private static final Set<String> EXCLUDED = new HashSet<>(Arrays.asList(Profile.PACKAGE, "com.android.systemui"));
+
     private String processName;
     private boolean installed;
     private Profile profile;
@@ -37,51 +45,51 @@ public final class GuardHook extends XposedModule {
     @Override public synchronized void onPackageReady(PackageReadyParam param) {
         String packageName = param.getPackageName();
         ApplicationInfo appInfo = param.getApplicationInfo();
-        // LSPosed scope is the explicit allowlist. Never hook critical system processes.
-        if (installed || packageName.equals(Profile.PACKAGE) || appInfo == null || appInfo.uid < 10000
-                || packageName.equals("com.android.systemui") || packageName.equals("com.android.settings")) return;
+        // The LSPosed scope is the allowlist; system processes stay untouched even if added to it.
+        if (installed || appInfo == null || appInfo.uid < Process.FIRST_APPLICATION_UID || EXCLUDED.contains(packageName)) return;
         try {
             profile = new Profile(getRemotePreferences(Profile.PREFS));
         } catch (RuntimeException | XposedFrameworkError error) {
-            if (param.isFirstPackage()) log("inactive package=" + packageName + ": remote preferences unavailable: " + error);
+            if (param.isFirstPackage()) log("inactive package=" + packageName + ": settings unavailable: " + error);
             return;
         }
-        if (profile.enabled && !profile.managerEnabled && param.isFirstPackage()) {
-            log("inactive package=" + packageName + ": KernelSU module state not synced for this boot (marker "
-                + (Profile.bootMarker().isEmpty() ? "unreadable" : "mismatch") + ")");
+        String reason = profile.inactiveReason(Profile.bootId());
+        if (reason == null && BROWSERS.contains(packageName) && !profile.browsers) reason = "browser protection is off";
+        if (reason != null) {
+            if (param.isFirstPackage()) log("inactive package=" + packageName + ": " + reason);
+            return;
         }
-        if (!profile.enabled || !profile.managerEnabled || (BROWSERS.contains(packageName) && !profile.browsers)) return;
         installed = true;
-        // Only the main browser process writes the profile, and it has not read it yet at this point.
+        // Only the main browser process rewrites the profile, before the browser reads it.
         if (BROWSERS.contains(packageName) && packageName.equals(processName)) browserSettings(appInfo.dataDir);
-        System.setProperty("regionguard.active", Profile.VERSION);
-        System.setProperty("regionguard.zone", profile.zone);
+        String nativeStatus;
         try {
-            try { System.loadLibrary("regionguard"); }
-            catch (UnsatisfiedLinkError first) { System.load(getModuleApplicationInfo().sourceDir + "!/lib/arm64-v8a/libregionguard.so"); }
-            NativeBridge.configure(profile.zone, profile.language, profile.locale.getLanguage(), profile.locale.getCountry());
-            System.setProperty("regionguard.native", NativeBridge.probe());
-        } catch (Throwable error) { log("native unavailable: " + error); }
+            // Loading the library makes LSPosed run its native_init, which hooks libc's property reads.
+            System.loadLibrary("regionguard");
+            NativeBridge.configure(profile.zone, profile.language(), profile.locale.getLanguage(), profile.locale.getCountry());
+            nativeStatus = NativeBridge.probe();
+        } catch (Throwable error) {
+            nativeStatus = "unavailable";
+            log("native property hooks unavailable: " + error);
+        }
         localeHooks();
         telephonyHooks();
         locationHooks();
         wifiHooks();
-        propertyHooks();
         browserHooks(param.getClassLoader());
+        String status = nativeStatus;
         hookNamed(Application.class, "attach", chain -> {
             try {
                 return chain.proceed();
             } finally {
                 try {
                     Context context = (Context) chain.getArg(0);
-                    Configuration configuration = context.getResources().getConfiguration();
-                    configuration.setLocales(new LocaleList(profile.locale));
-                    configuration.mcc = 0; configuration.mnc = 0;
-                    context.getResources().updateConfiguration(configuration, context.getResources().getDisplayMetrics());
+                    Resources resources = context.getResources();
+                    resources.updateConfiguration(regional(resources.getConfiguration()), resources.getDisplayMetrics());
                 } catch (Throwable ignored) {}
                 log("active package=" + packageName + " process=" + processName + " hooks=" + hookCount
                     + " zone=" + TimeZone.getDefault().getID() + " locale=" + Locale.getDefault().toLanguageTag()
-                    + " native=" + System.getProperty("regionguard.native", "unavailable"));
+                    + " property=" + systemProperty("persist.sys.timezone") + " native=" + status);
             }
         });
     }
@@ -112,24 +120,39 @@ public final class GuardHook extends XposedModule {
         hookCount += hookNamed(android.icu.util.TimeZone.class, "getDefault", chain -> icuZone.clone());
         hookCount += hookNamed(Resources.class, "getConfiguration", chain -> {
             Object result = chain.proceed();
-            if (!(result instanceof Configuration)) return result;
-            Configuration copy = new Configuration((Configuration) result);
-            copy.setLocales(new LocaleList(profile.locale)); copy.mcc = 0; copy.mnc = 0;
-            return copy;
+            return result instanceof Configuration ? regional((Configuration) result) : result;
         });
         Class<?> localeManager = findClass("android.app.LocaleManager", null);
         constant(localeManager, "getSystemLocales", new LocaleList(profile.locale));
         constant(localeManager, "getApplicationLocales", new LocaleList(profile.locale));
-        Class<?> timezoneGetter = findClass("libcore.util.TimezoneGetter", null);
-        constant(timezoneGetter, "getId", profile.zone);
+        constant(findClass("libcore.util.TimezoneGetter", null), "getId", profile.zone);
+        Hooker systemLocales = chain -> {
+            for (Object argument : chain.getArgs()) if ("system_locales".equals(argument)) return profile.language();
+            return chain.proceed();
+        };
+        hookCount += hookNamed(android.provider.Settings.System.class, "getString", systemLocales);
+        hookCount += hookNamed(android.provider.Settings.System.class, "getStringForUser", systemLocales);
     }
 
+    /** A copy with the configured locale and without the SIM's country code (MCC/MNC). */
+    private Configuration regional(Configuration configuration) {
+        Configuration copy = new Configuration(configuration);
+        copy.setLocales(new LocaleList(profile.locale));
+        copy.mcc = 0;
+        copy.mnc = 0;
+        return copy;
+    }
+
+    /**
+     * Answers as a phone without a SIM. Identifiers that need a privileged permission (IMEI, IMSI, ICCID)
+     * are left alone: apps cannot read them anyway, and an empty answer instead of the usual
+     * SecurityException would stand out.
+     */
     private void telephonyHooks() {
         for (String name : new String[]{"getSimCountryIso", "getSimCountryIsoForPhone", "getNetworkCountryIso", "getNetworkCountryIsoForPhone",
                 "getSimOperator", "getSimOperatorNumeric", "getSimOperatorNumericForPhone", "getSimOperatorName", "getSimOperatorNameForPhone",
                 "getNetworkOperator", "getNetworkOperatorForPhone", "getNetworkOperatorName", "getNetworkOperatorNameForPhone",
-                "getSubscriberId", "getSimSerialNumber", "getLine1Number", "getLine1AlphaTag", "getVoiceMailNumber",
-                "getDeviceId", "getImei", "getMeid", "getSimCarrierIdName", "getSimSpecificCarrierIdName", "getGroupIdLevel1", "getNai"}) {
+                "getLine1Number", "getLine1AlphaTag", "getVoiceMailNumber", "getSimCarrierIdName", "getSimSpecificCarrierIdName", "getGroupIdLevel1"}) {
             constant(TelephonyManager.class, name, "");
         }
         for (String name : new String[]{"getSimState", "getSimStateForSlotIndex"}) constant(TelephonyManager.class, name, TelephonyManager.SIM_STATE_ABSENT);
@@ -150,6 +173,7 @@ public final class GuardHook extends XposedModule {
         constant(SubscriptionInfo.class, "getMnc", 0);
     }
 
+    /** Answers as a phone with location turned off: requests are accepted and never produce a fix. */
     private void locationHooks() {
         constant(LocationManager.class, "getLastKnownLocation", null);
         constant(LocationManager.class, "getAllProviders", Collections.emptyList());
@@ -157,11 +181,26 @@ public final class GuardHook extends XposedModule {
         constant(LocationManager.class, "getBestProvider", null);
         constant(LocationManager.class, "isProviderEnabled", false);
         constant(LocationManager.class, "isLocationEnabled", false);
-        for (String name : new String[]{"requestLocationUpdates", "requestSingleUpdate", "getCurrentLocation"}) {
-            hookCount += hookNamed(LocationManager.class, name, chain -> {
-                throw new SecurityException("Location access disabled by RegionGuard");
-            }, ExceptionMode.PASSTHROUGH);
+        for (String name : new String[]{"requestLocationUpdates", "requestSingleUpdate"}) {
+            hookCount += hookNamed(LocationManager.class, name, chain -> null);
         }
+        // A current-location request on a disabled provider is answered with null.
+        hookCount += hookNamed(LocationManager.class, "getCurrentLocation", chain -> {
+            Executor executor = null;
+            Consumer<Location> consumer = null;
+            for (Object argument : chain.getArgs()) {
+                if (argument instanceof Executor) executor = (Executor) argument;
+                else if (argument instanceof Consumer) {
+                    @SuppressWarnings("unchecked") Consumer<Location> callback = (Consumer<Location>) argument;
+                    consumer = callback;
+                }
+            }
+            if (executor != null && consumer != null) {
+                Consumer<Location> callback = consumer;
+                executor.execute(() -> callback.accept(null));
+            }
+            return null;
+        });
         constant(findClass("android.location.Geocoder", null), "isPresent", false);
     }
 
@@ -176,54 +215,25 @@ public final class GuardHook extends XposedModule {
         constant(findClass("android.net.NetworkInfo", null), "getExtraInfo", "");
     }
 
-    private String property(String key) {
-        if (key.equals("persist.sys.timezone")) return profile.zone;
-        if (key.equals("persist.sys.locale") || key.equals("ro.product.locale")) return profile.language;
-        if (key.equals("persist.sys.language") || key.equals("ro.product.locale.language")) return profile.locale.getLanguage();
-        if (key.equals("persist.sys.country") || key.equals("ro.product.locale.region")) return profile.locale.getCountry();
-        if (key.startsWith("gsm.sim.operator.") || key.startsWith("gsm.operator.") || key.startsWith("vendor.gsm.sim.operator.") || key.startsWith("vendor.gsm.operator.")) return "";
-        if (key.equals("gsm.sim.state")) return "ABSENT,ABSENT";
-        if (key.equals("ro.oplus.regionmark") || key.equals("ro.vendor.oplus.regionmark") || key.equals("persist.sys.oplus.region")
-                || key.equals("persist.sys.oplus.regionmark") || key.equals("ro.miui.region") || key.equals("ro.csc.countryiso_code")) return "";
-        return null;
-    }
-
-    private void propertyHooks() {
-        Hooker localeSetting = chain -> {
-            for (Object argument : chain.getArgs()) if ("system_locales".equals(argument)) return profile.language;
-            return chain.proceed();
-        };
-        hookCount += hookNamed(android.provider.Settings.System.class, "getString", localeSetting);
-        hookCount += hookNamed(android.provider.Settings.System.class, "getStringForUser", localeSetting);
-        hookCount += hookNamed(findClass("android.os.SystemProperties", null), "get", chain -> {
-            if (!chain.getArgs().isEmpty() && chain.getArg(0) instanceof String) {
-                String replacement = property((String) chain.getArg(0));
-                if (replacement != null) return replacement;
-            }
-            return chain.proceed();
-        });
-    }
-
-    /** Chromium browsers (Chrome, Edge): page languages, WebRTC IP handling, geolocation and sensors. */
+    /** Page languages, WebRTC IP handling, geolocation and sensors in the Chromium profile. */
     private void browserSettings(String dataDir) {
         java.io.File file = new java.io.File(dataDir, BrowserPrefs.PROFILE);
-        if (!file.isFile()) return; // WebView browsers, or a profile the browser has not created yet.
+        if (!file.isFile()) return; // The browser has not created its profile yet.
         try { log("browser settings checked, changed=" + BrowserPrefs.enforce(file, profile.locale)); }
         catch (Throwable error) { log("browser settings unavailable: " + error); }
     }
 
+    /** Chromium takes its initial ICU time zone and locale from these. */
     private void browserHooks(ClassLoader loader) {
-        // Chromium gets its initial ICU timezone and locale from Android. These hooks
-        // also cover WebView hosts. The preference installer handles persisted languages.
         Class<?> localeUtils = findClass("org.chromium.base.LocaleUtils", loader);
-        constant(localeUtils, "getDefaultLocaleString", profile.language);
-        constant(localeUtils, "getDefaultLocaleListString", profile.language);
+        constant(localeUtils, "getDefaultLocaleString", profile.language());
+        constant(localeUtils, "getDefaultLocaleListString", profile.language());
         constant(findClass("org.chromium.base.TimezoneUtils", loader), "getDefaultTimeZoneId", profile.zone);
     }
 
     private void constant(Class<?> clazz, String name, Object value) {
         hookCount += hookNamed(clazz, name, chain -> {
-            // Do not return an incompatible type for vendor-specific overloads.
+            // Vendor overloads may return another type: those keep their own answer.
             Class<?> type = ((Method) chain.getExecutable()).getReturnType();
             if (value == null && !type.isPrimitive()) return null;
             if (type.isInstance(value) || (type == int.class && value instanceof Integer)
@@ -231,25 +241,31 @@ public final class GuardHook extends XposedModule {
             return chain.proceed();
         });
     }
+
     private int hookNamed(Class<?> clazz, String name, Hooker hooker) {
-        return hookNamed(clazz, name, hooker, ExceptionMode.DEFAULT);
-    }
-    private int hookNamed(Class<?> clazz, String name, Hooker hooker, ExceptionMode mode) {
         if (clazz == null) return 0;
         int count = 0;
         try {
             for (Method method : clazz.getDeclaredMethods()) {
                 if (method.getName().equals(name) && !Modifier.isAbstract(method.getModifiers())) {
-                    hook(method).setExceptionMode(mode).intercept(hooker);
+                    hook(method).intercept(hooker);
                     count++;
                 }
             }
         } catch (Throwable error) { log("hook failed " + clazz.getName() + "." + name + ": " + error.getClass().getSimpleName()); }
         return count;
     }
+
     private static Class<?> findClass(String name, ClassLoader loader) {
         try { return Class.forName(name, false, loader); }
         catch (ClassNotFoundException | LinkageError ignored) { return null; }
     }
+
+    /** Reads a property the way framework Java code does, through the hooked libc. */
+    private static String systemProperty(String key) {
+        try { return (String) Class.forName("android.os.SystemProperties").getMethod("get", String.class).invoke(null, key); }
+        catch (Throwable error) { return "unreadable"; }
+    }
+
     private void log(String message) { log(Log.INFO, "RegionGuard", "[RegionGuard] " + message); }
 }

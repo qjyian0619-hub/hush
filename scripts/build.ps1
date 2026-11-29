@@ -9,6 +9,10 @@ function Run([string]$Exe, [string[]]$Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "Failed ($LASTEXITCODE): $Exe" }
 }
+# ksu-module/module.prop is the one place that sets the version; the backend APK takes it from there.
+$moduleProp = Get-Content -LiteralPath (Join-Path $project 'ksu-module\module.prop')
+$version = ($moduleProp | Select-String -Pattern '^version=(.+)$').Matches[0].Groups[1].Value
+$versionCode = ($moduleProp | Select-String -Pattern '^versionCode=([0-9]+)$').Matches[0].Groups[1].Value
 $keystore = Join-Path $project 'signing\local.jks'
 if (!(Test-Path -LiteralPath $keystore -PathType Leaf)) { throw 'The existing signing/local.jks is required.' }
 New-Item -ItemType Directory -Force -Path $BuildRoot,(Join-Path $project 'dist') | Out-Null
@@ -50,17 +54,19 @@ foreach ($variant in @(@{Name='regionguard';Manifest='AndroidManifest.xml';Modul
     $classpath = $androidJar
     $sources = @($probeSource)
     $d8Args = @('--min-api','28','--lib',$androidJar,'--output',$dex,$classesJar)
+    $aaptVersion = @()
     if ($variant.Module) {
         $classpath = (@($androidJar,$apiJar) + $serviceJars) -join ';'
         $sources = $moduleSources
         # The framework supplies the API at runtime. Only the service implementation and its AIDL are program inputs.
         $d8Args += @('--lib',$apiJar) + $serviceJars
+        $aaptVersion = @('--version-code',$versionCode,'--version-name',$version)
     }
     Run 'javac' (@('-J-Duser.language=en','-source','8','-target','8','-encoding','UTF-8','-classpath',$classpath,'-d',$classes) + $sources)
     Run 'jar' @('--create','--file',$classesJar,'-C',$classes,'.')
     Run (Join-Path $tools 'd8.bat') $d8Args
     Copy-Item -LiteralPath (Join-Path $BuildRoot $variant.Manifest) -Destination (Join-Path $packageDir 'AndroidManifest.xml') -Force
-    Run (Join-Path $tools 'aapt.exe') @('package','-f','-M',(Join-Path $packageDir 'AndroidManifest.xml'),'-S',(Join-Path $BuildRoot 'res'),'-I',$androidJar,'-F',$unsigned)
+    Run (Join-Path $tools 'aapt.exe') (@('package','-f','-M',(Join-Path $packageDir 'AndroidManifest.xml'),'-S',(Join-Path $BuildRoot 'res'),'-I',$androidJar,'-F',$unsigned) + $aaptVersion)
     $zipCode = @'
 import pathlib, sys, zipfile
 p, target, dex, notices = map(pathlib.Path, sys.argv[1:])
@@ -75,7 +81,7 @@ with zipfile.ZipFile(target, 'a', compression=zipfile.ZIP_DEFLATED) as z:
     $aligned = Join-Path $BuildRoot ($variant.Name + '-aligned.apk')
     Run (Join-Path $tools 'zipalign.exe') @('-f','-P','16','4',$unsigned,$aligned)
     $output = Join-Path $project ('dist\' + $variant.Name + '.apk')
-    Run (Join-Path $tools 'apksigner.bat') @('sign','--ks',$keystore,'--ks-key-alias','regionguard','--ks-pass','pass:android','--key-pass','pass:android','--out',$output,$aligned)
+    Run (Join-Path $tools 'apksigner.bat') @('sign','--ks',$keystore,'--ks-key-alias','regionguard','--ks-pass','pass:android','--key-pass','pass:android','--v4-signing-enabled','false','--out',$output,$aligned)
     Run (Join-Path $tools 'apksigner.bat') @('verify',$output)
     Get-FileHash -LiteralPath $output -Algorithm SHA256 | Select-Object Path,Hash
 }

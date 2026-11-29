@@ -117,10 +117,12 @@ function renderState(state) {
   showSelectedZone();
   if (!state.enabled) {
     setStatus('inactive', '保护已关闭');
-  } else if (state.managerEnabled && state.sharedPreferences) {
+  } else if (state.active) {
     setStatus('active', '运行中');
+  } else if (!state.module) {
+    setStatus('pending', '模块已停用', '在 KernelSU 中启用 hush 后生效');
   } else {
-    setStatus('pending', '等待生效', 'KernelSU 模块状态尚未同步');
+    setStatus('error', '未生效', '后台读不到本次开机的标识');
   }
 
   const language = state.language || '—';

@@ -1,7 +1,7 @@
 param([switch]$Restore)
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
-$targets = @('com.anthropic.claude','com.anthropic.aibo','com.android.chrome','com.microsoft.emmx','mark.via','com.quark.browser')
+$targets = @('com.anthropic.claude','com.anthropic.aibo','com.android.chrome','com.microsoft.emmx','mark.via')
 $operations = @('COARSE_LOCATION','FINE_LOCATION','WIFI_SCAN','READ_PHONE_STATE','READ_PHONE_NUMBERS','BLUETOOTH_SCAN')
 $backupPath = Join-Path $project 'backup\settings-backup.json'
 function Adb([string[]]$Arguments) {

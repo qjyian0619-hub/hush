@@ -19,7 +19,7 @@ public final class DeviceSetup {
         boolean applying = args.length >= 2 && args.length <= 3 && "apply".equals(args[0]);
         boolean restoring = args.length == 2 && "restore".equals(args[0]);
         if (!applying && !restoring) throw new IllegalArgumentException("apply BACKUP_FILE [LANGUAGE] | restore BACKUP_FILE");
-        Locale locale = Locale.forLanguageTag(args.length == 3 ? args[2] : Profile.DEFAULT_LANGUAGE);
+        Locale locale = Locale.forLanguageTag(args.length == 3 ? args[2] : "en-US");
         File backupFile = new File(args[1]);
         JSONObject backup = backupFile.exists() ? BrowserPrefs.read(backupFile) : new JSONObject();
         for (String[] entry : PREF_FILES) {

@@ -1,11 +1,10 @@
 package dev.local.regionguard;
 
 import android.app.Activity;
-import android.content.Context;
 import android.location.LocationManager;
-import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.LocaleList;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
@@ -19,69 +18,96 @@ import java.nio.file.Files;
 import java.util.Locale;
 import java.util.TimeZone;
 import org.json.JSONObject;
+import org.json.JSONTokener;
 
+/**
+ * hush Probe (dev.local.regionguard.probe), a separate test app without network access. Add it to the
+ * LSPosed scope and open it: it shows what an app reads through each protected API, and what a page in
+ * its WebView reads, and saves the report as files/report.json.
+ */
 public final class ProbeActivity extends Activity {
-    private JSONObject report;
+    private static final String PAGE_SCRIPT = "JSON.stringify({language:navigator.language,languages:navigator.languages,"
+        + "timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,offset:new Date().getTimezoneOffset(),"
+        + "winterOffset:new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),summerOffset:new Date('2026-07-15T12:00:00Z').getTimezoneOffset()})";
+
+    private final JSONObject report = new JSONObject();
     private TextView text;
+
+    interface Reading { Object read() throws Exception; }
+
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        LinearLayout layout = new LinearLayout(this); layout.setPadding(30,80,30,30); layout.setOrientation(LinearLayout.VERTICAL);
-        text = new TextView(this); text.setTextSize(15); layout.addView(text);
-        WebView web = new WebView(this); layout.addView(web, new LinearLayout.LayoutParams(-1, 0, 1)); setContentView(layout);
-        report = new JSONObject();
-        put("active", () -> System.getProperty("regionguard.active", "off"));
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(30, 80, 30, 30);
+        text = new TextView(this);
+        text.setTextSize(15);
+        layout.addView(text);
+        WebView web = new WebView(this);
+        layout.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+        setContentView(layout);
+
         put("locale", () -> Locale.getDefault().toLanguageTag());
         put("localeList", () -> LocaleList.getDefault().toLanguageTags());
         put("timezone", () -> TimeZone.getDefault().getID());
         put("zoneId", () -> java.time.ZoneId.systemDefault().getId());
         put("icuTimezone", () -> android.icu.util.TimeZone.getDefault().getID());
-        put("native", () -> System.getProperty("regionguard.native", "unavailable"));
         put("resourceLocales", () -> getResources().getConfiguration().getLocales().toLanguageTags());
         put("resourceMcc", () -> getResources().getConfiguration().mcc);
         put("resourceMnc", () -> getResources().getConfiguration().mnc);
-        TelephonyManager tm = getSystemService(TelephonyManager.class);
-        put("simCountry", () -> tm.getSimCountryIso()); put("simOperator", () -> tm.getSimOperator());
-        put("simName", () -> tm.getSimOperatorName()); put("networkCountry", () -> tm.getNetworkCountryIso());
-        put("networkOperator", () -> tm.getNetworkOperator()); put("simState", () -> tm.getSimState());
-        put("hasSim", () -> tm.hasIccCard()); put("modems", () -> tm.getActiveModemCount());
+        TelephonyManager telephony = getSystemService(TelephonyManager.class);
+        put("simCountry", telephony::getSimCountryIso);
+        put("simOperator", telephony::getSimOperator);
+        put("simName", telephony::getSimOperatorName);
+        put("networkCountry", telephony::getNetworkCountryIso);
+        put("networkOperator", telephony::getNetworkOperator);
+        put("simState", telephony::getSimState);
+        put("hasSim", telephony::hasIccCard);
+        put("modems", telephony::getActiveModemCount);
         put("subscriptions", () -> String.valueOf(getSystemService(SubscriptionManager.class).getActiveSubscriptionInfoList()));
-        put("cellInfo", () -> String.valueOf(tm.getAllCellInfo()));
-        LocationManager lm = getSystemService(LocationManager.class);
-        put("locationEnabled", () -> lm.isLocationEnabled());
-        put("lastLocation", () -> String.valueOf(lm.getLastKnownLocation("network")));
-        WifiManager wm = getSystemService(WifiManager.class);
-        put("ssid", () -> wm.getConnectionInfo().getSSID());
-        put("bssid", () -> wm.getConnectionInfo().getBSSID());
-        put("wifiScans", () -> wm.getScanResults().size());
-        put("locationEnabled", () -> getSystemService(LocationManager.class).isLocationEnabled());
-        put("lastLocation", () -> String.valueOf(getSystemService(LocationManager.class).getLastKnownLocation("gps")));
-        WifiManager wifi = (WifiManager)getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        put("ssid", () -> wifi.getConnectionInfo().getSSID()); put("bssid", () -> wifi.getConnectionInfo().getBSSID());
+        put("cellInfo", () -> String.valueOf(telephony.getAllCellInfo()));
+        LocationManager location = getSystemService(LocationManager.class);
+        put("locationEnabled", location::isLocationEnabled);
+        put("lastLocation", () -> String.valueOf(location.getLastKnownLocation(LocationManager.GPS_PROVIDER)));
+        WifiManager wifi = getSystemService(WifiManager.class);
+        put("ssid", () -> wifi.getConnectionInfo().getSSID());
+        put("bssid", () -> wifi.getConnectionInfo().getBSSID());
         put("wifiScans", () -> wifi.getScanResults().size());
         for (String key : new String[]{"gsm.sim.operator.iso-country", "gsm.sim.operator.numeric", "gsm.operator.iso-country",
-                "persist.sys.timezone", "persist.sys.locale", "persist.sys.language", "persist.sys.country", "ro.oplus.regionmark"}) {
+                "persist.sys.timezone", "persist.sys.locale", "ro.product.locale", "ro.oplus.regionmark"}) {
             put(key, () -> Class.forName("android.os.SystemProperties").getMethod("get", String.class).invoke(null, key));
         }
-        web.getSettings().setJavaScriptEnabled(true); WebView.setWebContentsDebuggingEnabled(true);
+        persist();
+
+        web.getSettings().setJavaScriptEnabled(true);
+        WebView.setWebContentsDebuggingEnabled(true);
         web.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView view, String url) {
-                String worker = "onmessage=()=>postMessage({language:navigator.language,languages:navigator.languages,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,offset:new Date().getTimezoneOffset()})";
-                String setup = "window.__workerReport=null;try{const w=new Worker(URL.createObjectURL(new Blob(["+JSONObject.quote(worker)+"],{type:'text/javascript'})));w.onmessage=e=>{window.__workerReport=e.data;w.terminate()};w.postMessage(0)}catch(e){window.__workerReport={error:String(e)}}";
-                web.evaluateJavascript(setup, ignored -> {});
-                String script = "JSON.stringify({language:navigator.language,languages:navigator.languages,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,offset:new Date().getTimezoneOffset(),winterOffset:new Date('2026-01-15T12:00:00Z').getTimezoneOffset(),summerOffset:new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),dateString:new Date('2026-11-26T12:00:00Z').toString(),worker:window.__workerReport})";
-                new android.os.Handler(getMainLooper()).postDelayed(() -> {
-                web.evaluateJavascript(script, value -> {
-                    try { report.put("webview", new JSONObject(new org.json.JSONTokener(value).nextValue().toString())); }
-                    catch (Exception e) { try {report.put("webviewError", String.valueOf(e));} catch (Exception ignored) {} }
+                // Give a fresh renderer time to receive the zone from the app, as a page would.
+                new Handler(getMainLooper()).postDelayed(() -> view.evaluateJavascript(PAGE_SCRIPT, value -> {
+                    put("webview", () -> new JSONObject(new JSONTokener(value).nextValue().toString()));
                     persist();
-                });
-                }, 700);
+                }), 700);
             }
         });
-        web.loadDataWithBaseURL("https://offline.invalid/", "<!doctype html><html><body><h2>Offline local test</h2><p>No external resources, accounts or Claude connections.</p></body></html>", "text/html", "UTF-8", null);
-        persist();
+        web.loadDataWithBaseURL("https://offline.invalid/", "<!doctype html><title>hush probe</title><p>Offline page</p>", "text/html", "UTF-8", null);
     }
-    interface Getter { Object get() throws Exception; }
-    private void put(String key, Getter getter) { try {report.put(key, getter.get());} catch(Throwable e){try{report.put(key,"ERROR: "+e.getClass().getSimpleName());}catch(Exception ignored){}} }
-    private void persist() { try {String json = report.toString(2); text.setText(json); Files.write(new File(getFilesDir(),"report.json").toPath(), json.getBytes(StandardCharsets.UTF_8));}catch(Exception e){text.setText(e.toString());} }
+
+    private void put(String key, Reading reading) {
+        try {
+            report.put(key, reading.read());
+        } catch (Throwable error) {
+            try { report.put(key, "ERROR: " + error.getClass().getSimpleName()); } catch (Exception ignored) {}
+        }
+    }
+
+    private void persist() {
+        try {
+            String json = report.toString(2);
+            text.setText(json);
+            Files.write(new File(getFilesDir(), "report.json").toPath(), json.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception error) {
+            text.setText(error.toString());
+        }
+    }
 }

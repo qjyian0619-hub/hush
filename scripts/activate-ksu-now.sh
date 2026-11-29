@@ -1,29 +1,45 @@
 #!/system/bin/sh
-# This module has only user-space scripts/UI. Promote exactly its staged directory.
+# Run by install-ksu.ps1 after `ksud module install`: swaps the staged module in without a reboot.
+# Only the Zygisk part has to wait for the next boot.
 STAGE=/data/adb/modules_update/regionguard
 LIVE=/data/adb/modules/regionguard
 STATE=/data/adb/regionguard
+BB=/data/adb/ksu/bin/busybox
 fail() { echo "hush activation failed: $1" >&2; exit 1; }
-mkdir -p "$STATE" || fail "cannot create module state directory"
-chmod 0700 "$STATE"
-if [ -d "$STAGE" ]; then
-  [ ! -L "$STAGE" ] && [ "$(realpath "$STAGE")" = "$STAGE" ] || fail "unexpected staged path"
-  grep -q '^id=regionguard$' "$STAGE/module.prop" || fail "unexpected staged module id"
-  for boot_only in system system.prop post-fs-data.sh sepolicy.rule initrc; do
-    [ ! -e "$STAGE/$boot_only" ] || fail "module requires boot-time work"
-  done
+is_module() { [ -d "$1" ] && [ ! -L "$1" ] && grep -qx 'id=regionguard' "$1/module.prop"; }
+
+# A KernelSU with hot install has already put the new module in place.
+new=$STAGE
+is_module "$new" || new=$LIVE
+is_module "$new" || fail "hush is not installed"
+for boot_only in system system.prop post-fs-data.sh sepolicy.rule; do
+  [ ! -e "$new/$boot_only" ] || fail "the module needs a reboot ($boot_only)"
+done
+mkdir -p "$STATE" && chmod 0700 "$STATE" || fail "cannot create $STATE"
+
+# The new watch.sh also stops a watcher of an older version; wait until it has let go of the lock.
+sh "$new/watch.sh" stop
+for tick in 1 2 3 4 5 6 7 8 9 10; do
+  "$BB" flock -n "$STATE/watch.lock" true && break
+  [ "$tick" -lt 10 ] || fail "the old watcher did not stop"
+  sleep 0.5
+done
+
+if [ "$new" = "$STAGE" ]; then
   if [ -e "$LIVE" ]; then
-    [ -d "$LIVE" ] && [ ! -L "$LIVE" ] && [ "$(realpath "$LIVE")" = "$LIVE" ] || fail "unexpected live path"
-    grep -q '^id=regionguard$' "$LIVE/module.prop" || fail "unexpected live module id"
-    previous="$STATE/previous-module-$(date +%s)-$$"
-    [ ! -e "$previous" ] || fail "backup already exists"
-    mv "$LIVE" "$previous" || fail "cannot retain previous module directory"
+    is_module "$LIVE" || fail "unexpected directory at $LIVE"
+    retired="$STATE/retired-module"
+    rm -rf "$retired" && mv "$LIVE" "$retired" || fail "cannot move the old module aside"
+    mv "$STAGE" "$LIVE" || { mv "$retired" "$LIVE"; fail "cannot activate the staged module"; }
+    rm -rf "$retired"
+  else
+    mv "$STAGE" "$LIVE" || fail "cannot activate the staged module"
   fi
-  mv "$STAGE" "$LIVE" || fail "cannot activate staged module"
-  rm -f "$LIVE/update"
 fi
-[ -d "$LIVE" ] && grep -q '^id=regionguard$' "$LIVE/module.prop" || fail "module not found"
-sh "$LIVE/service.sh" || fail "cannot start state synchronization"
-sh "$LIVE/bridge.sh" module-state true || fail "cannot initialize backend"
-echo "hush UI and state synchronization activated; no phone reboot performed."
-echo "The Zygisk part (Chrome/Edge first-page time zone) loads with Zygisk Next at the next reboot."
+rm -f "$LIVE/update"
+rm -rf "$STATE"/previous-module-*
+
+sh "$LIVE/service.sh" || fail "cannot start the watcher"
+sh "$LIVE/bridge.sh" status || fail "the backend did not answer"
+echo
+echo "hush is active. No reboot was done; the Zygisk part loads at the next boot."

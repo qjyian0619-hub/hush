@@ -8,14 +8,18 @@ import android.util.Log;
 import io.github.libxposed.service.XposedService;
 import io.github.libxposed.service.XposedServiceHelper;
 
-/** Receives the framework binder for module configuration requests. */
+/**
+ * Holds the LSPosed service binder, which the framework hands to this process once, when it starts.
+ * If that binder fails, the process retires once its replies are out; bridge.sh retries, and the
+ * retry starts a new process that receives a new binder.
+ */
 final class ProfileService implements XposedServiceHelper.OnServiceListener {
     private static final long BIND_TIMEOUT_MS = 5_000;
     private static final long REPLY_GRACE_MS = 100;
     private static final ProfileService CONNECTION = new ProfileService();
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final Runnable recycle = this::recycleIfIdle;
+    private final Runnable retire = this::retireIfIdle;
     private XposedService service;
     private IllegalStateException failure;
     private int pendingCalls;
@@ -33,7 +37,7 @@ final class ProfileService implements XposedServiceHelper.OnServiceListener {
         while (service == null) {
             if (failure != null) throw failure;
             long remaining = deadline - SystemClock.elapsedRealtime();
-            if (remaining <= 0) throw loseConnection(null, "Timed out waiting for the LSPosed configuration service", null);
+            if (remaining <= 0) throw loseConnection(null, "LSPosed did not connect", null);
             wait(remaining);
         }
         return service;
@@ -42,14 +46,15 @@ final class ProfileService implements XposedServiceHelper.OnServiceListener {
     @Override public synchronized void onServiceBind(XposedService connected) {
         service = connected;
         failure = null;
-        main.removeCallbacks(recycle);
+        main.removeCallbacks(retire);
         notifyAll();
     }
 
     @Override public synchronized void onServiceDied(XposedService disconnected) {
-        if (service == disconnected) loseConnection(disconnected, "LSPosed configuration service disconnected", null);
+        if (service == disconnected) loseConnection(disconnected, "LSPosed disconnected", null);
     }
 
+    /** Gives up on a binder that failed; the returned exception is the reply for the current call. */
     static IllegalStateException discard(XposedService service, String reason, Throwable cause) {
         return CONNECTION.loseConnection(service, reason, cause);
     }
@@ -58,16 +63,17 @@ final class ProfileService implements XposedServiceHelper.OnServiceListener {
         if (failure != null) return failure;
         if (service != expected) return new IllegalStateException(reason, cause);
         service = null;
-        failure = new IllegalStateException(reason + ". RegionGuard restarting pid=" + Process.myPid(), cause);
+        // bridge.sh looks for "restarting pid=" to wait for this process before it retries.
+        failure = new IllegalStateException(reason + "; backend restarting pid=" + Process.myPid(), cause);
         notifyAll();
-        scheduleRecycle();
+        scheduleRetire();
         return failure;
     }
 
     static void confirmConnected(XposedService expected) {
         synchronized (CONNECTION) {
             if (CONNECTION.failure != null) throw CONNECTION.failure;
-            if (CONNECTION.service != expected) throw new IllegalStateException("LSPosed configuration connection changed during the request");
+            if (CONNECTION.service != expected) throw new IllegalStateException("LSPosed connection changed during the call");
         }
     }
 
@@ -78,18 +84,17 @@ final class ProfileService implements XposedServiceHelper.OnServiceListener {
     static void callFinished() {
         synchronized (CONNECTION) {
             CONNECTION.pendingCalls--;
-            CONNECTION.scheduleRecycle();
+            CONNECTION.scheduleRetire();
         }
     }
 
-    // libxposed only pushes a binder. Retire this process after replies have had time to leave it.
-    private void scheduleRecycle() {
+    private void scheduleRetire() {
         if (failure == null || pendingCalls != 0) return;
-        main.removeCallbacks(recycle);
-        main.postDelayed(recycle, REPLY_GRACE_MS);
+        main.removeCallbacks(retire);
+        main.postDelayed(retire, REPLY_GRACE_MS);
     }
 
-    private synchronized void recycleIfIdle() {
+    private synchronized void retireIfIdle() {
         if (failure == null || pendingCalls != 0) return;
         Log.w("RegionGuard", "[RegionGuard] " + failure.getMessage());
         Process.killProcess(Process.myPid());

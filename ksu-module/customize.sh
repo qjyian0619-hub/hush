@@ -3,31 +3,28 @@
 [ "$ARCH" = arm64 ] || abort "! This build requires arm64 Android."
 [ "$API" -ge 28 ] || abort "! Android 9 or newer is required."
 [ -f /data/adb/modules/zygisk_lsposed/module.prop ] || abort "! Install and enable LSPosed first."
-ui_print "- Installing the backend for owner user 0"
-backend_apk="$MODPATH/backend.apk"
-[ -f "$backend_apk" ] || abort "! Backend APK is missing."
-apk_size=$(stat -c %s "$backend_apk") || abort "! Cannot read the backend APK size."
-[ "$apk_size" -gt 0 ] || abort "! Backend APK is empty."
-# Keep the APK file accessible to the installer and hand Package Manager a pipe.
-install_output=$(
-  { cat "$backend_apk" | /system/bin/pm install --user 0 -r -S "$apk_size"; } 2>&1
-) || abort "! Backend install failed: $install_output"
+
+ui_print "- Installing the backend app for user 0"
+apk="$MODPATH/backend.apk"
+size=$(stat -c %s "$apk" 2>/dev/null) && [ "$size" -gt 0 ] || abort "! The backend APK is missing."
+# Package Manager reads the APK from a pipe, so the file needs no particular SELinux label.
+output=$(cat "$apk" | /system/bin/pm install --user 0 -r -S "$size" 2>&1) || abort "! Backend install failed: $output"
+rm -f "$apk"
+# uninstall.sh disables the backend; a reinstall turns it back on.
 /system/bin/pm enable --user 0 dev.local.regionguard >/dev/null 2>&1
-set_perm "$MODPATH/action.sh" 0 0 0755
-set_perm "$MODPATH/bridge.sh" 0 0 0755
-set_perm "$MODPATH/watch.sh" 0 0 0755
-set_perm "$MODPATH/service.sh" 0 0 0755
-set_perm "$MODPATH/uninstall.sh" 0 0 0755
-set_perm_recursive "$MODPATH/zygisk" 0 0 0755 0644
-zygisk_found=false
-for zygisk_module in zygisksu rezygisk neozygisk; do [ -d "/data/adb/modules/$zygisk_module" ] && zygisk_found=true; done
-[ "$zygisk_found" = true ] || ui_print "! No supported Zygisk loader detected for browser protection"
+
+set_perm_recursive "$MODPATH" 0 0 0755 0644
+for script in action.sh bridge.sh service.sh uninstall.sh watch.sh; do set_perm "$MODPATH/$script" 0 0 0755; done
+
+found=false
+for loader in zygisksu rezygisk neozygisk; do [ -d "/data/adb/modules/$loader" ] && found=true; done
+[ "$found" = true ] || ui_print "! No Zygisk loader found: a cold-started browser's first page will read the real time zone"
+
 if [ "$KSU_HAS_HOT_INSTALL" = true ]; then
   MODULE_HOT_INSTALL_REQUEST=true
   MODULE_HOT_RUN_SCRIPT=service.sh
-  ui_print "- Requested immediate activation without a reboot"
+  ui_print "- Active now; the Zygisk part loads at the next reboot"
 else
-  ui_print "- Installer stages this module; activate using the supplied PC installer or your next manual reboot"
+  ui_print "- Active after a reboot (or run scripts/install-ksu.ps1 from the PC to skip it)"
 fi
-ui_print "- Reboot after installing or updating the Zygisk component"
-ui_print "- No launcher icons. Open hush from KernelSU."
+ui_print "- Open hush from KernelSU (WebUI or action button)"

@@ -1,6 +1,6 @@
 id=regionguard
 name=hush
-version=1.1.1
-versionCode=14
+version=1.2
+versionCode=15
 author=qiyian
-description=为 LSPosed 作用域内的应用设置语言与时区，限制应用读取 SIM、运营商及定位信息。通过 KernelSU WebUI 配置。
+description=让 LSPosed 中勾选的应用使用所选时区和对应语言，并读不到 SIM、运营商、定位和 Wi-Fi 信息。在 WebUI 中设置。

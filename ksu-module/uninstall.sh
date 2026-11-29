@@ -1,12 +1,8 @@
 #!/system/bin/sh
+# KernelSU runs this when it removes the module. The "remove" flag is set, so the status call turns
+# protection off. The backend app is disabled rather than uninstalled, so a reinstall keeps its settings.
 MODDIR=${0%/*}
-# Disable the backend and retain its data for a future reinstall.
-sh "$MODDIR/bridge.sh" module-state false >/dev/null 2>&1
+sh "$MODDIR/bridge.sh" status >/dev/null 2>&1
+sh "$MODDIR/watch.sh" stop
 /system/bin/pm disable-user --user 0 dev.local.regionguard >/dev/null 2>&1
-if [ -f /data/adb/regionguard/watch.pid ]; then
-  pid=$(cat /data/adb/regionguard/watch.pid)
-  case "$pid" in ''|*[!0-9]*) ;; *)
-    if [ -r "/proc/$pid/cmdline" ] && tr '\000' ' ' <"/proc/$pid/cmdline" | grep -q '/regionguard/watch.sh'; then kill "$pid"; fi
-    ;;
-  esac
-fi
+rm -rf /data/adb/regionguard

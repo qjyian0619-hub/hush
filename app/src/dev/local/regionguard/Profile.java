@@ -1,73 +1,104 @@
 package dev.local.regionguard;
 
+import android.content.SharedPreferences;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.TimeZone;
-import android.content.SharedPreferences;
+import java.util.regex.Pattern;
 
-public final class Profile {
-    public static final String PACKAGE = "dev.local.regionguard";
-    public static final String PREFS = "profile";
-    public static final String VERSION = "1.1.1";
-    public static final String DEFAULT_ZONE = "America/Los_Angeles";
-    public static final String DEFAULT_LANGUAGE = "en-US";
-    public static final String[] ZONES = {
-        DEFAULT_ZONE, "America/New_York", "Asia/Tokyo", "Asia/Taipei", "Asia/Singapore", "Europe/London", "UTC"
+/**
+ * The settings hooked apps read when they start, kept in LSPosed's remote preferences. Only the
+ * backend writes them, on behalf of the KernelSU module (bridge.sh).
+ */
+final class Profile {
+    static final String PACKAGE = "dev.local.regionguard";
+    static final String PREFS = "profile";
+    static final String[] ZONES = {
+        "America/Los_Angeles", "America/New_York", "Asia/Tokyo", "Asia/Taipei", "Asia/Singapore", "Europe/London", "UTC"
     };
-    public final String zone;
-    public final String language;
-    public final Locale locale;
-    public final boolean enabled;
-    public final boolean browsers;
-    public final boolean managed;
-    public final boolean managerEnabled;
-    public Profile(SharedPreferences preferences) {
+    private static final Pattern BOOT_ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+
+    private static final String ZONE = "zone";
+    private static final String ENABLED = "enabled";
+    private static final String BROWSERS = "browsers";
+    private static final String MODULE_BOOT = "module_boot";
+
+    final String zone;
+    final Locale locale;
+    /** App protection, switched in the WebUI. */
+    final boolean enabled;
+    /** Browser protection for Chrome and Edge, switched in the WebUI. */
+    final boolean browsers;
+    /** Kernel boot id of the boot during which the KernelSU module is on, or "" while it is off. */
+    final String moduleBoot;
+
+    Profile(SharedPreferences preferences) {
         Map<String, ?> values = preferences.getAll();
-        String candidate = (String) value(values, "zone", DEFAULT_ZONE);
-        boolean valid = false;
-        for (String item : TimeZone.getAvailableIDs()) if (item.equals(candidate)) {valid = true; break;}
-        zone = valid ? candidate : DEFAULT_ZONE;
-        language = languageForZone(zone);
-        locale = Locale.forLanguageTag(language);
-        enabled = (Boolean) value(values, "enabled", true);
-        browsers = (Boolean) value(values, "browsers", true);
-        managed = (Boolean) value(values, "ksu_managed", false);
-        String boot = bootMarker();
-        managerEnabled = managed && (Boolean) value(values, "ksu_enabled", false) && !boot.isEmpty()
-            && boot.equals(value(values, "ksu_boot", ""));
+        Object zoneValue = values.get(ZONE);
+        zone = isZone(zoneValue) ? (String) zoneValue : ZONES[0];
+        locale = Locale.forLanguageTag(languageFor(zone));
+        enabled = !Boolean.FALSE.equals(values.get(ENABLED));
+        browsers = !Boolean.FALSE.equals(values.get(BROWSERS));
+        Object boot = values.get(MODULE_BOOT);
+        moduleBoot = boot instanceof String ? (String) boot : "";
     }
 
-    private static String languageForZone(String zone) {
+    /** The complete preference set for these settings; nothing else is ever stored. */
+    static Map<String, Object> values(String zone, boolean enabled, boolean browsers, String moduleBoot) {
+        Map<String, Object> values = new HashMap<>();
+        values.put(ZONE, zone);
+        values.put(ENABLED, enabled);
+        values.put(BROWSERS, browsers);
+        values.put(MODULE_BOOT, moduleBoot);
+        return values;
+    }
+
+    String language() {
+        return locale.toLanguageTag();
+    }
+
+    /**
+     * Why a process starting now runs unprotected, or null when protection applies. A module state
+     * from an earlier boot never counts: if the module is switched off in KernelSU, nothing on the
+     * phone syncs it after the next reboot, and only the changed boot id reveals that.
+     */
+    String inactiveReason(String bootId) {
+        if (!enabled) return "app protection is off";
+        if (moduleBoot.isEmpty()) return "the KernelSU module is off";
+        if (bootId.isEmpty()) return "the kernel boot id is unreadable";
+        if (!bootId.equals(moduleBoot)) return "the KernelSU module has not been synced since this boot";
+        return null;
+    }
+
+    static boolean isZone(Object zone) {
+        return Arrays.asList(ZONES).contains(zone);
+    }
+
+    static boolean isBootId(String value) {
+        return value != null && BOOT_ID.matcher(value).matches();
+    }
+
+    /** The kernel's id for the current boot, or "" if this process cannot read it. */
+    static String bootId() {
+        try {
+            String id = new String(Files.readAllBytes(Paths.get("/proc/sys/kernel/random/boot_id")), StandardCharsets.US_ASCII).trim();
+            return isBootId(id) ? id : "";
+        } catch (Exception | LinkageError error) {
+            return "";
+        }
+    }
+
+    private static String languageFor(String zone) {
         switch (zone) {
             case "Asia/Tokyo": return "ja-JP";
             case "Asia/Taipei": return "zh-TW";
             case "Asia/Singapore": return "en-SG";
             case "Europe/London": return "en-GB";
-            default: return DEFAULT_LANGUAGE;
+            default: return "en-US";
         }
-    }
-
-    private static Object value(Map<String, ?> values, String key, Object fallback) {
-        Object value = values.get(key);
-        return value == null ? fallback : value;
-    }
-    /**
-     * Identifies the current boot, read the same way in the backend and in every hooked app. Apps may not
-     * read ro.boottime.* (SELinux boottime_prop), so this uses system_server's start time, which is new on
-     * every boot, or the kernel boot id. The source is part of the marker: two processes that can only
-     * read different sources never match, so protection stays off instead of trusting a stale state.
-     */
-    public static String bootMarker() {
-        try {
-            String firstBoot = (String) Class.forName("android.os.SystemProperties").getDeclaredMethod("get", String.class)
-                .invoke(null, "ro.runtime.firstboot");
-            if (firstBoot != null && firstBoot.matches("[0-9]{1,24}")) return "firstboot:" + firstBoot;
-        } catch (Throwable ignored) {}
-        try {
-            String bootId = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get("/proc/sys/kernel/random/boot_id")),
-                java.nio.charset.StandardCharsets.US_ASCII).trim();
-            if (bootId.matches("[0-9a-f-]{36}")) return "boot_id:" + bootId;
-        } catch (Throwable ignored) {}
-        return "";
     }
 }

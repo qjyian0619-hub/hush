@@ -43,5 +43,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    print('Local diagnostic server on 127.0.0.1:8765', flush=True)
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    print('Local diagnostic server on 127.0.0.1:8765, reports go to ' + str(REPORTS), flush=True)
     http.server.ThreadingHTTPServer(('127.0.0.1', 8765), Handler).serve_forever()

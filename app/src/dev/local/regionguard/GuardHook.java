@@ -31,8 +31,6 @@ import java.util.function.Consumer;
 
 /** Runs in every app in the LSPosed scope. Protection is decided once, when the app's process starts. */
 public final class GuardHook extends XposedModule {
-    /** Chromium browsers: their profile is rewritten and their renderers get the zone from the Zygisk part. */
-    private static final Set<String> BROWSERS = new HashSet<>(Arrays.asList("com.android.chrome", "com.microsoft.emmx"));
     private static final Set<String> EXCLUDED = new HashSet<>(Arrays.asList(Profile.PACKAGE, "com.android.systemui"));
 
     private String processName;
@@ -53,15 +51,16 @@ public final class GuardHook extends XposedModule {
             if (param.isFirstPackage()) log("inactive package=" + packageName + ": settings unavailable: " + error);
             return;
         }
-        String reason = profile.inactiveReason(Profile.bootId());
-        if (reason == null && BROWSERS.contains(packageName) && !profile.browsers) reason = "browser protection is off";
+        String bootId = Profile.bootId();
+        String reason = profile.inactiveReason(bootId);
+        if (reason == null && !profile.protects(packageName, bootId)) reason = "browser protection is off";
         if (reason != null) {
             if (param.isFirstPackage()) log("inactive package=" + packageName + ": " + reason);
             return;
         }
         installed = true;
         // Only the main browser process rewrites the profile, before the browser reads it.
-        if (BROWSERS.contains(packageName) && packageName.equals(processName)) browserSettings(appInfo.dataDir);
+        if (Profile.BROWSER_APPS.contains(packageName) && packageName.equals(processName)) browserSettings(appInfo.dataDir);
         String nativeStatus;
         try {
             // Loading the library makes LSPosed run its native_init, which hooks libc's property reads.

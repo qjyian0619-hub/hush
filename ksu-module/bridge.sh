@@ -15,6 +15,7 @@ fi
 shift
 
 fail() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
+processes() { ps -A -o NAME | awk -v app="$1" '$0 == app || index($0, app ":") == 1 { n++ } END { print n + 0 }'; }
 
 module=true
 if [ -e "$MODDIR/disable" ] || [ -e "$MODDIR/remove" ]; then module=false; fi
@@ -43,7 +44,7 @@ backend() {
 # this boot. Their app zygotes keep the zone they started with, so a change ends them; the next
 # renderer comes from a new zygote. Pages already open are not affected.
 publish() {
-  state=$(cat /data/user/0/dev.local.regionguard/files/ksu-state.json) || fail "Cannot read the backend state."
+  state=$(cat /data/user_de/0/dev.local.regionguard/files/ksu-state.json) || fail "Cannot read the backend state."
   zone=$(printf '%s' "$state" | sed -n 's/.*"browserZone":"\([^"]*\)".*/\1/p' | sed 's#\\/#/#g')
   previous=$(cat "$STATE/renderer-zone" 2>/dev/null)
   if [ -n "$zone" ]; then
@@ -57,6 +58,16 @@ publish() {
       for pid in $(pidof "$zygote"); do kill "$pid" 2>/dev/null; done
     done
   fi
+  # Apps that just became protected may be running unprotected. End their background processes so the
+  # next start is protected; "am kill" leaves foreground and foreground-service processes alone.
+  for app in $(printf '%s' "$state" | sed -n 's/.*"restart":\[\([^]]*\)\].*/\1/p' | tr ',' ' ' | tr -d '"'); do
+    case "$app" in *[!A-Za-z0-9._]*) continue ;; esac
+    before=$(processes "$app")
+    [ "$before" -gt 0 ] || continue
+    /system/bin/am kill --user 0 "$app"
+    sleep 0.3
+    echo "$(date '+%F %T') $app: $before processes before the restart, $(processes "$app") left" >&2
+  done
   printf '%s\n' "$state"
 }
 

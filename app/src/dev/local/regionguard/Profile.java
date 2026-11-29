@@ -6,8 +6,10 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -20,6 +22,8 @@ final class Profile {
     static final String[] ZONES = {
         "America/Los_Angeles", "America/New_York", "Asia/Tokyo", "Asia/Taipei", "Asia/Singapore", "Europe/London", "UTC"
     };
+    /** Chromium browsers, governed by browser protection: their profile is rewritten, and their renderers get the zone from the Zygisk part. */
+    static final Set<String> BROWSER_APPS = new HashSet<>(Arrays.asList("com.android.chrome", "com.microsoft.emmx"));
     private static final Pattern BOOT_ID = Pattern.compile("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
 
     private static final String ZONE = "zone";
@@ -72,6 +76,11 @@ final class Profile {
         if (bootId.isEmpty()) return "the kernel boot id is unreadable";
         if (!bootId.equals(moduleBoot)) return "the KernelSU module has not been synced since this boot";
         return null;
+    }
+
+    /** Whether a process of this app starting now is protected. */
+    boolean protects(String packageName, String bootId) {
+        return inactiveReason(bootId) == null && (browsers || !BROWSER_APPS.contains(packageName));
     }
 
     static boolean isZone(Object zone) {

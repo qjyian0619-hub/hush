@@ -1,6 +1,6 @@
 id=regionguard
 name=hush
-version=1.2
-versionCode=15
+version=1.2.1
+versionCode=16
 author=qiyian
 description=让 LSPosed 中勾选的应用使用所选时区和对应语言，并读不到 SIM、运营商、定位和 Wi-Fi 信息。在 WebUI 中设置。

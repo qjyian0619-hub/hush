@@ -40,7 +40,7 @@ if ($Restore) {
     exit
 }
 $language = 'en-US'
-$profileJson = Adb @('shell','su','-c','if [ -r /data/user/0/dev.local.regionguard/files/ksu-state.json ]; then cat /data/user/0/dev.local.regionguard/files/ksu-state.json; fi')
+$profileJson = Adb @('shell','su','-c','if [ -r /data/user_de/0/dev.local.regionguard/files/ksu-state.json ]; then cat /data/user_de/0/dev.local.regionguard/files/ksu-state.json; fi')
 if ($profileJson) {
     $profile = $profileJson | ConvertFrom-Json
     if ($profile.ok -and $profile.language -is [string] -and $profile.language -cmatch '\A[a-z]{2}(-[A-Z]{2})?\z') { $language = $profile.language }

@@ -2,7 +2,7 @@
 
 hush 是一个 KernelSU + LSPosed 模块。它让**你勾选的应用**以为自己在另一个时区，界面语言也随之切换，同时读不到 SIM、运营商、定位和 Wi-Fi 信息。手机本身的语言、时区、通话和网络都不受影响。
 
-当前版本 1.2，在 [Releases][releases] 下载 `hush-ksu-<版本>.zip`。
+当前版本 1.2.1，在 [Releases][releases] 下载 `hush-ksu-<版本>.zip`。
 
 > hush 只改变应用在本机读到的内容，不改变你的出口 IP，也不能保证账号安全。
 
@@ -69,6 +69,8 @@ KernelSU WebUI ──► bridge.sh ──► 后台应用（ContentProvider）�
 **配置。** WebUI 只加载本地文件，通过 `bridge.sh` 调用后台应用的 ContentProvider。后台再通过 libxposed service 把设置写进 LSPosed 的远程偏好，被注入的应用在启动时读取。
 
 **模块开关与开机标识。** 后台是普通应用，看不到 KernelSU，所以 `bridge.sh` 每次调用都附上两项只有 root 才知道的信息：模块开关是否打开，以及内核的开机标识（`/proc/sys/kernel/random/boot_id`）。应用启动时用自己读到的开机标识核对，只认本次开机同步过的状态。在 KernelSU 中关掉模块再重启手机，模块脚本不会运行，标识对不上，保护随之关闭。每次打开 WebUI 都会重新同步；`watch.sh` 用 inotify 监听模块目录里的 `disable` 和 `remove`，开关一变就同步。
+
+**开机。** 后台应用支持在解锁前运行，状态文件放在设备加密存储里，所以系统一启动完成（锁屏出现时）就能同步，不必等解锁。勾选的应用有的在解锁前就会被系统唤醒（推送、开机广播），在同步之前启动的进程不受保护。因此每当保护刚生效时（开机后的首次同步、打开应用保护或浏览器保护、在 KernelSU 中重新启用模块），`bridge.sh` 会结束这些应用的后台进程，下次启动即受保护。前台应用和带前台服务的进程不受影响。
 
 **应用进程。** `GuardHook` 由 LSPosed 注入勾选的应用。它设置默认时区和语言，并拦截电话、订阅、定位、Wi-Fi 和 `Settings` 的相关接口。原生库 `libregionguard.so` 通过 LSPosed 原生钩子接管 libc 的 `__system_property_get` / `read` / `read_callback`。Java 的 `SystemProperties` 也经由这里读取，所以 Java 和原生代码读到的时区、语言、SIM 和地区属性一致。IMEI、IMSI、ICCID 等需要特权权限的标识不拦截：普通应用本来就读不到，返回空值反而和系统行为不一致。系统 UI 和 UID 小于 10000 的进程一律不注入。
 

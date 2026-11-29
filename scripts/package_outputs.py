@@ -22,5 +22,6 @@ with ZipFile(dist / "regionguard-recovery.zip", "w", ZIP_DEFLATED) as archive:
         archive.write(root / relative, relative)
 names = ("regionguard.apk", "regionguard-probe.apk", "regionguard-zygisk-arm64-v8a.so", ksu_package, "regionguard-recovery.zip")
 checksums = [hashlib.sha256((dist / name).read_bytes()).hexdigest() + "  " + name for name in names]
-(dist / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="ascii")
+# Bytes, not text: on Windows write_text would turn the line ends into CRLF, which sha256sum -c rejects.
+(dist / "SHA256SUMS.txt").write_bytes("".join(line + "\n" for line in checksums).encode("ascii"))
 print(f"Packaged {ksu_package}, regionguard-recovery.zip and SHA256SUMS.txt")
